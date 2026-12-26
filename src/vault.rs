@@ -197,6 +197,27 @@ pub fn export_auth(id: &str) -> R<zeroize::Zeroizing<Vec<u8>>> {
     }
     read(id).map(zeroize::Zeroizing::new)
 }
+pub fn usage_material(id: &str) -> R<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>)> {
+    let encrypted =
+        fs::read(file(id)?).map_err(|_| "未保存登录状态，请先保存或预登录".to_owned())?;
+    let saved = crypt(&encrypted, false)?;
+    checked(&saved, id)?;
+    if let Ok(active) = fs::read(home()?.join("auth.json")) {
+        if identity(&active).is_ok_and(|current| current == id) {
+            return Ok((zeroize::Zeroizing::new(active), encrypted));
+        }
+    }
+    Ok((zeroize::Zeroizing::new(saved), encrypted))
+}
+pub fn update_usage_auth(id: &str, original_snapshot: &[u8], auth: &[u8]) -> R<()> {
+    checked(auth, id)?;
+    let _guard = Lock::acquire()?;
+    let path = file(id)?;
+    if fs::read(&path).map_err(|_| "无法检查登录状态")? != original_snapshot {
+        return Ok(());
+    }
+    atomic(&path, &crypt(auth, true)?)
+}
 pub fn import_auth(bytes: &[u8]) -> R<State> {
     let email = auth_email(bytes)?;
     let state = parse_account_read(&json!({"account":{"type":"chatgpt","email":email}}))?;
@@ -451,7 +472,7 @@ pub fn diagnose() -> R<Value> {
     }).collect::<Vec<_>>();
     let current = probe(None).map(|s| s.label).ok();
     Ok(
-        json!({"version":"0.17.1","cliAccountLabel":current,"desktopProcessIds":desktop_pids()?,"accounts":accounts,"latestStage":latest_stage(),"desktopRestartPerformedByDiagnose":false}),
+        json!({"version":"0.18.0","cliAccountLabel":current,"desktopProcessIds":desktop_pids()?,"accounts":accounts,"latestStage":latest_stage(),"desktopRestartPerformedByDiagnose":false}),
     )
 }
 #[cfg(test)]

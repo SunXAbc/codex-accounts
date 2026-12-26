@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod enroll;
+mod quota;
 mod transfer;
 mod vault;
 use eframe::egui::*;
@@ -16,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 type R<T> = Result<T, String>;
+const PAGE_SIZE: usize = 6;
 fn dir() -> PathBuf {
     if let Ok(exe) = env::current_exe() {
         if let Some(root) = exe.parent() {
@@ -376,6 +378,12 @@ fn book_test() {
     fs::remove_file(path).unwrap();
 }
 struct Desk {
+    quotas: std::collections::HashMap<String, quota::Entry>,
+    quota_rx: Option<mpsc::Receiver<quota::Event>>,
+    quota_cancel: Option<mpsc::Sender<()>>,
+    quota_worker: Option<thread::JoinHandle<()>>,
+    quota_last: Instant,
+    quota_pending: bool,
     add_choice: bool,
     add_choice_opened: Instant,
     transfer_rx: Option<mpsc::Receiver<R<transfer::Outcome>>>,
@@ -418,6 +426,12 @@ fn disconnected_worker() {
 }
 impl Drop for Desk {
     fn drop(&mut self) {
+        if let Some(cancel) = self.quota_cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(worker) = self.quota_worker.take() {
+            let _ = worker.join();
+        }
         if let Some(cancel) = self.enroll_cancel.take() {
             let _ = cancel.send(());
         }
@@ -427,6 +441,97 @@ impl Drop for Desk {
     }
 }
 impl Desk {
+    fn refresh_quotas(&mut self) {
+        if self.quota_rx.is_some() {
+            return;
+        }
+        let ids = self
+            .book
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter(|(id, _, _)| vault::has(id))
+            .map(|(id, _, _)| id.clone())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            self.quota_pending = false;
+            self.quota_last = Instant::now();
+            return;
+        }
+        for id in &ids {
+            self.quotas
+                .entry(id.clone())
+                .or_insert(quota::Entry {
+                    snapshot: None,
+                    error: None,
+                    refreshing: false,
+                })
+                .refreshing = true;
+        }
+        let (rx, cancel, worker) = quota::spawn(ids);
+        self.quota_pending = false;
+        self.quota_rx = Some(rx);
+        self.quota_cancel = Some(cancel);
+        self.quota_worker = Some(worker);
+        self.quota_last = Instant::now();
+    }
+    fn poll_quotas(&mut self, ctx: &Context) {
+        let mut events = if let Some(rx) = &self.quota_rx {
+            ctx.request_repaint_after(Duration::from_millis(80));
+            rx.try_iter().collect::<Vec<_>>()
+        } else {
+            return;
+        };
+        if events.is_empty()
+            && self
+                .quota_worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+        {
+            if let Some(worker) = self.quota_worker.take() {
+                let _ = worker.join();
+            }
+            if let Some(rx) = &self.quota_rx {
+                events.extend(rx.try_iter());
+            }
+            if events.is_empty() {
+                events.push(quota::Event::Done);
+            }
+        }
+        for event in events {
+            match event {
+                quota::Event::Result(id, result) => {
+                    let entry = self.quotas.entry(id).or_insert(quota::Entry {
+                        snapshot: None,
+                        error: None,
+                        refreshing: false,
+                    });
+                    entry.refreshing = false;
+                    match result {
+                        Ok(snapshot) => {
+                            entry.snapshot = Some(snapshot);
+                            entry.error = None;
+                        }
+                        Err(error) => entry.error = Some(error),
+                    }
+                }
+                quota::Event::Done => {
+                    self.quota_rx = None;
+                    self.quota_cancel = None;
+                    if let Some(worker) = self.quota_worker.take() {
+                        let _ = worker.join();
+                    }
+                    for entry in self.quotas.values_mut() {
+                        if entry.refreshing {
+                            entry.refreshing = false;
+                            entry.error = Some("额度查询中断，请刷新".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn start_transfer(&mut self, id: Option<String>) {
         if self.rx.is_some() || self.enroll_rx.is_some() || self.transfer_rx.is_some() {
             self.notify("已有操作进行中，请稍后重试。");
@@ -478,8 +583,9 @@ impl Desk {
                         .ok()
                         .and_then(|book| book.iter().position(|row| row.0 == account.id))
                         .unwrap_or(0)
-                        / 7;
+                        / PAGE_SIZE;
                     self.tab = 0;
+                    self.quota_pending = true;
                     format!("{} 已导入，可在列表中切换使用", account.email)
                 }
                 Err(error) => error,
@@ -712,7 +818,7 @@ impl Desk {
                                 save_row(&mut book, &account, now());
                                 self.page =
                                     book.iter().position(|row| row.0 == account.id).unwrap_or(0)
-                                        / 7;
+                                        / PAGE_SIZE;
                                 self.commit(book, "新账号已保存，当前 Codex 保持使用中。");
                             } else {
                                 self.notify("凭证已加密保存，但账号列表不可读，请检查后重试。");
@@ -750,6 +856,7 @@ impl Desk {
         }
         if write_book(&a, &dir().join("accounts.json")).is_ok() {
             self.book = Ok(a);
+            self.quota_pending = true;
             self.notify(msg)
         } else {
             self.notify("保存失败，请检查文件权限")
@@ -765,6 +872,11 @@ impl Desk {
         }
     }
     fn refresh(&mut self, target: Option<String>) {
+        if target.is_none() {
+            self.refresh_quotas();
+        } else {
+            self.quota_pending = true;
+        }
         let (tx, rx) = mpsc::channel();
         self.last = Instant::now();
         self.rx = Some(rx);
@@ -839,6 +951,12 @@ impl Desk {
             .filter_map(|(id, _, _)| vault::saved_email(id).map(|email| (id.clone(), email)))
             .collect();
         let mut app = Self {
+            quotas: quota::empty_entries(),
+            quota_rx: None,
+            quota_cancel: None,
+            quota_worker: None,
+            quota_last: Instant::now(),
+            quota_pending: false,
             add_choice: env::args().any(|a| a == "--show-add-dialog"),
             add_choice_opened: Instant::now(),
             transfer_rx: None,
@@ -894,6 +1012,15 @@ fn font(n: f32, b: bool) -> FontId {
 impl eframe::App for Desk {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         update_corners(frame);
+        self.poll_quotas(ctx);
+        ctx.request_repaint_after(Duration::from_secs(60));
+        if (self.quota_pending || self.quota_last.elapsed() >= Duration::from_secs(300))
+            && self.rx.is_none()
+            && self.enroll_rx.is_none()
+            && self.transfer_rx.is_none()
+        {
+            self.refresh_quotas();
+        }
         self.poll_transfer(ctx);
         self.poll_enroll(ctx);
         if self.rx.is_some() {
@@ -921,7 +1048,8 @@ impl eframe::App for Desk {
                                 }
                                 let exists = a.iter().any(|x| x.0 == s.id);
                                 save_row(&mut a, &s, now());
-                                self.page = a.iter().position(|x| x.0 == s.id).unwrap_or(0) / 7;
+                                self.page =
+                                    a.iter().position(|x| x.0 == s.id).unwrap_or(0) / PAGE_SIZE;
                                 self.commit(
                                     a,
                                     &format!(
@@ -1151,7 +1279,7 @@ impl eframe::App for Desk {
                     if busy {
                         "正在刷新…"
                     } else {
-                        "刷新账号状态"
+                        "刷新账号状态和额度"
                     },
                 );
                 let mut refresh = manual;
@@ -1192,6 +1320,7 @@ impl eframe::App for Desk {
                 let mut login_request = None;
                 let mut export_request = None;
                 let mut tab = self.tab;
+                let mut quota_refresh = false;
                 let (add, hover, pressed) = hit(
                     ui,
                     rect(20., 24., 44., 44.),
@@ -1257,8 +1386,8 @@ impl eframe::App for Desk {
                         ));
                     }
                 }
-                center(42., 623., "0.17.1", 11., false, dim);
-                let pages = book.len().div_ceil(7).max(1);
+                center(42., 623., "0.18.0", 11., false, dim);
+                let pages = book.len().div_ceil(PAGE_SIZE).max(1);
                 self.page = self.page.min(pages - 1);
                 let mut prefs = self.prefs;
                 if self.tab == 0 {
@@ -1300,34 +1429,49 @@ impl eframe::App for Desk {
                         mid,
                     );
                     text(771., 118., "切换", 12., false, mid);
+                    if btn(
+                        ui,
+                        650.,
+                        118.,
+                        100.,
+                        if self.quota_rx.is_some() {
+                            "额度更新中…"
+                        } else {
+                            "刷新额度"
+                        },
+                        0,
+                        self.quota_rx.is_none() && !busy,
+                    ) {
+                        quota_refresh = true;
+                    }
                     if pages > 1 {
-                        if btn(ui, 475., 118., 66., "上一页", 0, self.page > 0) {
+                        if btn(ui, 400., 118., 66., "上一页", 0, self.page > 0) {
                             self.confirm = None;
                             self.page -= 1
                         }
                         center(
-                            580.,
+                            497.,
                             118.,
                             &format!("{} / {}", self.page + 1, pages),
                             12.,
                             false,
                             mid,
                         );
-                        if btn(ui, 618., 118., 66., "下一页", 0, self.page + 1 < pages) {
+                        if btn(ui, 530., 118., 66., "下一页", 0, self.page + 1 < pages) {
                             self.confirm = None;
                             self.page += 1
                         }
                     }
-                    for i in 0..7 {
-                        let idx = self.page * 7 + i;
-                        let y = 163. + i as f32 * 53.;
+                    for i in 0..PAGE_SIZE {
+                        let idx = self.page * PAGE_SIZE + i;
+                        let y = 163. + i as f32 * 70.;
                         let Some((id, name, stamp)) = book.get(idx) else {
                             continue;
                         };
                         let current = state.is_some_and(|s| s.id == *id);
                         let listed = vault::has(id);
                         if current {
-                            fill(110., y - 25., 737., 50., 9, 0x191a20);
+                            fill(110., y - 27., 737., 66., 9, 0x191a20);
                             fill(111., y - 10., 3., 20., 2, white)
                         }
                         center(140., y, &format!("{:02}", idx + 1), 12., false, mid);
@@ -1338,7 +1482,7 @@ impl eframe::App for Desk {
                         };
                         text(
                             171.,
-                            y - 9.,
+                            y - 13.,
                             &format!(
                                 "{}     ·     {}",
                                 caption,
@@ -1358,7 +1502,7 @@ impl eframe::App for Desk {
                         );
                         text(
                             171.,
-                            y + 11.,
+                            y + 6.,
                             &format!(
                                 "{}      {}",
                                 self.emails
@@ -1377,6 +1521,69 @@ impl eframe::App for Desk {
                             false,
                             dim,
                         );
+                        let quota_entry = self.quotas.get(id);
+                        let (quota_text, quota_color, quota_tip) = if let Some(entry) = quota_entry
+                        {
+                            if let Some(snapshot) = &entry.snapshot {
+                                let stale = if entry.error.is_some() {
+                                    " · 上次值"
+                                } else if entry.refreshing {
+                                    " · 刷新中"
+                                } else {
+                                    ""
+                                };
+                                let error = entry
+                                    .error
+                                    .as_ref()
+                                    .map(|e| format!("\n刷新失败：{e}"))
+                                    .unwrap_or_default();
+                                (
+                                    format!("{}{}", snapshot.summary(), stale),
+                                    if entry.error.is_some() {
+                                        0xc9b887
+                                    } else if snapshot.low() {
+                                        0xffbc7a
+                                    } else {
+                                        0xa8c8ba
+                                    },
+                                    format!("{}{}", snapshot.tooltip(), error),
+                                )
+                            } else if let Some(error) = &entry.error {
+                                ("额度：暂不可用".into(), 0xc9b887, error.clone())
+                            } else {
+                                (
+                                    "正在读取额度…".into(),
+                                    dim,
+                                    "独立查询此账号，不切换当前 Codex".into(),
+                                )
+                            }
+                        } else if listed {
+                            (
+                                "额度：等待查询".into(),
+                                dim,
+                                "点击左侧刷新图标查询额度".into(),
+                            )
+                        } else {
+                            (
+                                "额度：需先保存登录状态".into(),
+                                dim,
+                                "保存或预登录后可查询".into(),
+                            )
+                        };
+                        text(171., y + 25., &quota_text, 11., false, quota_color);
+                        let credits = quota_entry
+                            .and_then(|entry| entry.snapshot.as_ref())
+                            .map(|s| s.credits_label())
+                            .unwrap_or_else(|| "积分：未返回".into());
+                        text(516., y + 25., &credits, 10.5, false, dim);
+                        let quota_hover = ui.interact(
+                            rect(168., y + 16., 650., 23.).translate(offset),
+                            Id::new(("quota-hint", id)),
+                            Sense::hover(),
+                        );
+                        quota_hover.on_hover_ui(|ui| {
+                            ui.label(RichText::new(&quota_tip).font(font(12., false)));
+                        });
                         if current {
                             save |= btn(ui, 587., y, 66., "保存", 0, !busy)
                         } else if btn(ui, 587., y, 66., "预登录", 0, !busy) {
@@ -1434,7 +1641,10 @@ impl eframe::App for Desk {
                 } else if self.tab == 1 {
                     text(114., 47., "显示与刷新", 13., true, mid);
                     for (i, (title, desc)) in [
-                        ("定时刷新", "每 60 秒重新读取本机登录状态"),
+                        (
+                            "定时刷新",
+                            "每 60 秒刷新账号和额度；关闭时额度每 5 分钟更新",
+                        ),
                         ("显示操作提示", "保存或删除后，在底部短暂提示结果"),
                         ("显示保存时间", "在账号标识旁显示上次保存时间"),
                     ]
@@ -1541,6 +1751,9 @@ impl eframe::App for Desk {
                     }
                     self.refresh(switch)
                 }
+                if quota_refresh {
+                    self.refresh_quotas();
+                }
 
                 ctx.transform_layer_shapes(
                     ui.layer_id(),
@@ -1613,7 +1826,11 @@ impl eframe::App for Desk {
         self.add_account_dialog(ctx);
         if env::args().any(|a| a == "--preview") {
             ctx.request_repaint_after(Duration::from_millis(80));
-            if self.rx.is_none() && self.enroll_rx.is_none() && !self.shot {
+            if self.rx.is_none()
+                && self.enroll_rx.is_none()
+                && self.quota_rx.is_none()
+                && !self.shot
+            {
                 self.shot = true;
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()))
             }
@@ -1686,6 +1903,20 @@ fn dark_caption(cc: &eframe::CreationContext<'_>) {
     }
 }
 fn main() -> eframe::Result {
+    if env::args().any(|a| a == "--usage-check") {
+        let report = quota::check();
+        if let Ok(exe) = env::current_exe() {
+            let _ = fs::write(
+                exe.with_file_name("usage-check.json"),
+                serde_json::to_vec_pretty(&report).unwrap(),
+            );
+        }
+        std::process::exit(if report["currentAuthUnchanged"] == true {
+            0
+        } else {
+            1
+        });
+    }
     if env::args().any(|a| a == "--transfer-self-test") {
         let report = transfer::self_test();
         if let Ok(exe) = env::current_exe() {
@@ -1777,7 +2008,7 @@ fn main() -> eframe::Result {
         };
         if let Ok(exe) = env::current_exe() {
             let _ = fs::write(
-                exe.with_file_name("diagnostics-v017.json"),
+                exe.with_file_name("diagnostics-v018.json"),
                 serde_json::to_vec_pretty(&report).unwrap(),
             );
         }
