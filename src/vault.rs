@@ -472,7 +472,7 @@ pub fn diagnose() -> R<Value> {
     }).collect::<Vec<_>>();
     let current = probe(None).map(|s| s.label).ok();
     Ok(
-        json!({"version":"0.18.0","cliAccountLabel":current,"desktopProcessIds":desktop_pids()?,"accounts":accounts,"latestStage":latest_stage(),"desktopRestartPerformedByDiagnose":false}),
+        json!({"version":"0.18.1","cliAccountLabel":current,"desktopProcessIds":desktop_pids()?,"accounts":accounts,"latestStage":latest_stage(),"desktopRestartPerformedByDiagnose":false}),
     )
 }
 #[cfg(test)]

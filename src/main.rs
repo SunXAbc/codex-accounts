@@ -1320,7 +1320,6 @@ impl eframe::App for Desk {
                 let mut login_request = None;
                 let mut export_request = None;
                 let mut tab = self.tab;
-                let mut quota_refresh = false;
                 let (add, hover, pressed) = hit(
                     ui,
                     rect(20., 24., 44., 44.),
@@ -1386,7 +1385,7 @@ impl eframe::App for Desk {
                         ));
                     }
                 }
-                center(42., 623., "0.18.0", 11., false, dim);
+                center(42., 623., "0.18.1", 11., false, dim);
                 let pages = book.len().div_ceil(PAGE_SIZE).max(1);
                 self.page = self.page.min(pages - 1);
                 let mut prefs = self.prefs;
@@ -1429,21 +1428,6 @@ impl eframe::App for Desk {
                         mid,
                     );
                     text(771., 118., "切换", 12., false, mid);
-                    if btn(
-                        ui,
-                        650.,
-                        118.,
-                        100.,
-                        if self.quota_rx.is_some() {
-                            "额度更新中…"
-                        } else {
-                            "刷新额度"
-                        },
-                        0,
-                        self.quota_rx.is_none() && !busy,
-                    ) {
-                        quota_refresh = true;
-                    }
                     if pages > 1 {
                         if btn(ui, 400., 118., 66., "上一页", 0, self.page > 0) {
                             self.confirm = None;
@@ -1750,9 +1734,6 @@ impl eframe::App for Desk {
                         self.notice = Some((Instant::now(), "正在读取并保存当前账号…".into()));
                     }
                     self.refresh(switch)
-                }
-                if quota_refresh {
-                    self.refresh_quotas();
                 }
 
                 ctx.transform_layer_shapes(
