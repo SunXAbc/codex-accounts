@@ -355,6 +355,17 @@ fn age(t: u64) -> String {
         _ => format!("{} 天前", n / 86400),
     }
 }
+fn format_tokens(value: u64) -> String {
+    if value >= 1_000_000_000 {
+        format!("{:.2}B", value as f64 / 1_000_000_000_f64)
+    } else if value >= 1_000_000 {
+        format!("{:.2}M", value as f64 / 1_000_000_f64)
+    } else if value >= 1_000 {
+        format!("{:.1}K", value as f64 / 1_000_f64)
+    } else {
+        value.to_string()
+    }
+}
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -384,6 +395,10 @@ struct Desk {
     quota_worker: Option<thread::JoinHandle<()>>,
     quota_last: Instant,
     quota_pending: bool,
+    usages: std::collections::HashMap<String, quota::UsageEntry>,
+    usage_rx: Option<mpsc::Receiver<quota::UsageEvent>>,
+    usage_cancel: Option<mpsc::Sender<()>>,
+    usage_worker: Option<thread::JoinHandle<()>>,
     add_choice: bool,
     add_choice_opened: Instant,
     transfer_rx: Option<mpsc::Receiver<R<transfer::Outcome>>>,
@@ -432,6 +447,12 @@ impl Drop for Desk {
         if let Some(worker) = self.quota_worker.take() {
             let _ = worker.join();
         }
+        if let Some(cancel) = self.usage_cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(worker) = self.usage_worker.take() {
+            let _ = worker.join();
+        }
         if let Some(cancel) = self.enroll_cancel.take() {
             let _ = cancel.send(());
         }
@@ -442,7 +463,7 @@ impl Drop for Desk {
 }
 impl Desk {
     fn refresh_quotas(&mut self) {
-        if self.quota_rx.is_some() {
+        if self.quota_rx.is_some() || self.usage_rx.is_some() {
             return;
         }
         let ids = self
@@ -459,6 +480,7 @@ impl Desk {
             self.quota_last = Instant::now();
             return;
         }
+        self.refresh_usage(&ids);
         for id in &ids {
             self.quotas
                 .entry(id.clone())
@@ -475,6 +497,25 @@ impl Desk {
         self.quota_cancel = Some(cancel);
         self.quota_worker = Some(worker);
         self.quota_last = Instant::now();
+    }
+    fn refresh_usage(&mut self, ids: &[String]) {
+        if self.usage_rx.is_some() {
+            return;
+        }
+        for id in ids {
+            self.usages
+                .entry(id.clone())
+                .or_insert(quota::UsageEntry {
+                    usage: None,
+                    error: None,
+                    refreshing: false,
+                })
+                .refreshing = true;
+        }
+        let (rx, cancel, worker) = quota::spawn_usage(ids.to_vec());
+        self.usage_rx = Some(rx);
+        self.usage_cancel = Some(cancel);
+        self.usage_worker = Some(worker);
     }
     fn poll_quotas(&mut self, ctx: &Context) {
         let mut events = if let Some(rx) = &self.quota_rx {
@@ -531,6 +572,89 @@ impl Desk {
                 }
             }
         }
+    }
+    fn poll_usage(&mut self, ctx: &Context) {
+        let mut events = if let Some(rx) = &self.usage_rx {
+            ctx.request_repaint_after(Duration::from_millis(80));
+            rx.try_iter().collect::<Vec<_>>()
+        } else {
+            return;
+        };
+        if events.is_empty()
+            && self
+                .usage_worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+        {
+            if let Some(worker) = self.usage_worker.take() {
+                let _ = worker.join();
+            }
+            if let Some(rx) = &self.usage_rx {
+                events.extend(rx.try_iter());
+            }
+            if events.is_empty() {
+                events.push(quota::UsageEvent::Done);
+            }
+        }
+        for event in events {
+            match event {
+                quota::UsageEvent::Result(id, result) => {
+                    let entry = self.usages.entry(id).or_insert(quota::UsageEntry {
+                        usage: None,
+                        error: None,
+                        refreshing: false,
+                    });
+                    entry.refreshing = false;
+                    match result {
+                        Ok(usage) => {
+                            entry.usage = Some(usage);
+                            entry.error = None;
+                        }
+                        Err(error) => entry.error = Some(error),
+                    }
+                }
+                quota::UsageEvent::Done => {
+                    self.usage_rx = None;
+                    self.usage_cancel = None;
+                    if let Some(worker) = self.usage_worker.take() {
+                        let _ = worker.join();
+                    }
+                    for entry in self.usages.values_mut() {
+                        if entry.refreshing {
+                            entry.refreshing = false;
+                            entry.error = Some("Token 查询中断，请刷新".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn total_tokens(&self) -> (u64, usize, usize) {
+        let mut total: u64 = 0;
+        let mut loaded = 0;
+        let mut accounts = 0;
+        for (id, _, _) in self.book.as_ref().ok().into_iter().flatten() {
+            accounts += 1;
+            if let Some(Some(value)) = self.usages.get(id).map(|entry| entry.usage.as_ref()) {
+                if let Some(tokens) = value.lifetime {
+                    total = total.saturating_add(tokens);
+                    loaded += 1;
+                }
+            }
+        }
+        (total, loaded, accounts)
+    }
+    fn daily_tokens(&self) -> Vec<(String, u64)> {
+        let mut totals = std::collections::BTreeMap::<String, u64>::new();
+        for (id, _, _) in self.book.as_ref().ok().into_iter().flatten() {
+            if let Some(usage) = self.usages.get(id).and_then(|entry| entry.usage.as_ref()) {
+                for (date, tokens) in &usage.daily {
+                    let value = totals.entry(date.clone()).or_default();
+                    *value = value.saturating_add(*tokens);
+                }
+            }
+        }
+        totals.into_iter().collect()
     }
     fn start_transfer(&mut self, id: Option<String>) {
         if self.rx.is_some() || self.enroll_rx.is_some() || self.transfer_rx.is_some() {
@@ -957,6 +1081,10 @@ impl Desk {
             quota_worker: None,
             quota_last: Instant::now(),
             quota_pending: false,
+            usages: quota::empty_usage_entries(),
+            usage_rx: None,
+            usage_cancel: None,
+            usage_worker: None,
             add_choice: env::args().any(|a| a == "--show-add-dialog"),
             add_choice_opened: Instant::now(),
             transfer_rx: None,
@@ -1013,11 +1141,13 @@ impl eframe::App for Desk {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         update_corners(frame);
         self.poll_quotas(ctx);
+        self.poll_usage(ctx);
         ctx.request_repaint_after(Duration::from_secs(60));
         if (self.quota_pending || self.quota_last.elapsed() >= Duration::from_secs(300))
             && self.rx.is_none()
             && self.enroll_rx.is_none()
             && self.transfer_rx.is_none()
+            && self.usage_rx.is_none()
         {
             self.refresh_quotas();
         }
@@ -1274,7 +1404,7 @@ impl eframe::App for Desk {
 
                 let (manual, over, down) = hit(
                     ui,
-                    rect(20., 276., 43., 42.),
+                    rect(20., 336., 43., 42.),
                     !busy,
                     if busy {
                         "正在刷新…"
@@ -1286,7 +1416,7 @@ impl eframe::App for Desk {
                 if over || busy {
                     fill(
                         21.,
-                        277.,
+                        337.,
                         41.,
                         40.,
                         12,
@@ -1300,7 +1430,7 @@ impl eframe::App for Desk {
                 } else {
                     0.
                 };
-                let origin = pos2(41.5, 297.);
+                let origin = pos2(41.5, 357.);
                 for start in [turn + 0.12, turn + std::f32::consts::PI + 0.12] {
                     let point = |angle: f32| origin + Vec2::angled(angle) * 8.25;
                     p.add(Shape::line(
@@ -1343,7 +1473,10 @@ impl eframe::App for Desk {
                 p.circle_stroke(pos2(42., 46.), 11., st);
                 p.line_segment([pos2(37., 46.), pos2(47., 46.)], st);
                 p.line_segment([pos2(42., 41.), pos2(42., 51.)], st);
-                for (i, t) in ["账号列表", "切换设置", "操作记录"].iter().enumerate() {
+                for (i, t) in ["账号列表", "切换设置", "操作记录", "Token 统计"]
+                    .iter()
+                    .enumerate()
+                {
                     let y = 117. + i as f32 * 60.;
                     let (c, h, _) = hit(ui, rect(20., y - 21., 43., 42.), true, t);
                     if c {
@@ -1377,15 +1510,26 @@ impl eframe::App for Desk {
                                 pen.color,
                             );
                         }
-                    } else {
+                    } else if i == 2 {
                         p.circle_stroke(pos2(41.5, y), 8., pen);
                         p.add(Shape::line(
                             vec![pos2(41.5, y - 5.), pos2(41.5, y), pos2(45., y + 2.)],
                             pen,
                         ));
+                    } else {
+                        p.line_segment([pos2(34., y + 7.), pos2(34., y - 7.)], pen);
+                        p.line_segment([pos2(34., y + 7.), pos2(50., y + 7.)], pen);
+                        for k in 0..3 {
+                            let h = 5. + k as f32 * 4.;
+                            p.rect_filled(
+                                rect(37. + k as f32 * 4.5, y + 7. - h, 2.8, h),
+                                1,
+                                pen.color,
+                            );
+                        }
                     }
                 }
-                center(42., 623., "0.18.1", 11., false, dim);
+                center(42., 623., "0.18.2", 11., false, dim);
                 let pages = book.len().div_ceil(PAGE_SIZE).max(1);
                 self.page = self.page.min(pages - 1);
                 let mut prefs = self.prefs;
@@ -1554,7 +1698,25 @@ impl eframe::App for Desk {
                                 "保存或预登录后可查询".into(),
                             )
                         };
-                        text(171., y + 25., &quota_text, 11., false, quota_color);
+                        let token_text = match self.usages.get(id) {
+                            Some(entry) => entry
+                                .usage
+                                .as_ref()
+                                .and_then(|usage| usage.lifetime)
+                                .map(|tokens| format!("Token {}", format_tokens(tokens)))
+                                .unwrap_or_else(|| {
+                                    if entry.error.is_some() {
+                                        "Token：不可用".into()
+                                    } else if entry.refreshing {
+                                        "Token：读取中…".into()
+                                    } else {
+                                        "Token：未返回".into()
+                                    }
+                                }),
+                            None => "Token：等待查询".into(),
+                        };
+                        let row_usage = format!("{}    ·    {}", quota_text, token_text);
+                        text(171., y + 25., &row_usage, 10.5, false, quota_color);
                         let credits = quota_entry
                             .and_then(|entry| entry.snapshot.as_ref())
                             .map(|s| s.credits_label())
@@ -1651,10 +1813,105 @@ impl eframe::App for Desk {
                         false,
                         mid,
                     );
-                } else {
+                } else if self.tab == 2 {
                     text(114., 46., "本次运行  /  最近 12 条", 13., true, mid);
                     for (i, l) in self.logs.iter().rev().take(12).enumerate() {
                         text(131., 85. + i as f32 * 30., l, 13., false, white)
+                    }
+                } else {
+                    let daily = self.daily_tokens();
+                    let (total, loaded, accounts) = self.total_tokens();
+                    text(114., 46., "Token 用量统计", 13., true, mid);
+                    text(
+                        114.,
+                        73.,
+                        &format!(
+                            "累计 {}    ·    已读取 {}/{} 个账号",
+                            format_tokens(total),
+                            loaded,
+                            accounts
+                        ),
+                        14.,
+                        true,
+                        white,
+                    );
+                    if daily.is_empty() {
+                        center(478., 275., "暂无每日 Token 数据", 15., true, mid);
+                        center(
+                            478.,
+                            305.,
+                            "刷新左侧账号状态后会重新读取统计",
+                            12.,
+                            false,
+                            dim,
+                        );
+                    } else {
+                        let shown = daily.iter().rev().take(14).collect::<Vec<_>>();
+                        let max_value = shown
+                            .iter()
+                            .map(|(_, value)| *value)
+                            .max()
+                            .unwrap_or(1)
+                            .max(1);
+                        let left = 145.;
+                        let top = 125.;
+                        let width = 665.;
+                        let height = 275.;
+                        fill(left, top, width, height, 10, 0x17181e);
+                        p.line_segment(
+                            [
+                                pos2(left + 34., top + 20.),
+                                pos2(left + 34., top + height - 28.),
+                            ],
+                            Stroke::new(1_f32, col(0x4a4b56)),
+                        );
+                        p.line_segment(
+                            [
+                                pos2(left + 34., top + height - 28.),
+                                pos2(left + width - 18., top + height - 28.),
+                            ],
+                            Stroke::new(1_f32, col(0x4a4b56)),
+                        );
+                        let chart_w = width - 60.;
+                        let chart_h = height - 48.;
+                        let step = chart_w / shown.len().max(1) as f32;
+                        for (i, (date, value)) in shown.iter().enumerate() {
+                            let bar_h = chart_h * (*value as f32 / max_value as f32);
+                            let x = left + 42. + i as f32 * step + step * 0.18;
+                            let y = top + height - 28. - bar_h;
+                            p.rect_filled(
+                                rect(x, y, (step * 0.64).max(5.), bar_h.max(2.)),
+                                4,
+                                col(0x7d81c8),
+                            );
+                            if shown.len() <= 8 || i % 2 == 0 {
+                                text(x, top + height - 10., &date[5..], 9., false, dim);
+                            }
+                            if shown.len() <= 7 {
+                                text(x, y - 10., &format_tokens(*value), 9., false, mid);
+                            }
+                        }
+                        text(
+                            left + 42.,
+                            top + 13.,
+                            &format!("峰值 {}", format_tokens(max_value)),
+                            10.,
+                            false,
+                            mid,
+                        );
+                    }
+                    text(145., 438., "账号累计 Token", 12., true, mid);
+                    for (i, (id, label, _)) in book.iter().enumerate() {
+                        let x = 160. + (i % 2) as f32 * 340.;
+                        let y = 470. + (i / 2) as f32 * 30.;
+                        let amount = self
+                            .usages
+                            .get(id)
+                            .and_then(|entry| entry.usage.as_ref())
+                            .and_then(|usage| usage.lifetime)
+                            .map(format_tokens)
+                            .unwrap_or_else(|| "读取中…".into());
+                        text(x, y, &format!("{}    {}", label, amount), 12., false, white);
                     }
                 }
                 if self.book.is_err() {
@@ -1751,7 +2008,21 @@ impl eframe::App for Desk {
                         Color32::WHITE,
                     );
                 }
+                let (total_tokens, loaded_tokens, token_accounts) = self.total_tokens();
+                let total_title = if loaded_tokens == 0 {
+                    "Token 总计：读取中…".into()
+                } else if loaded_tokens < token_accounts {
+                    format!(
+                        "Token 总计：{}（{}/{}）",
+                        format_tokens(total_tokens),
+                        loaded_tokens,
+                        token_accounts
+                    )
+                } else {
+                    format!("Token 总计：{}", format_tokens(total_tokens))
+                };
                 text(30., 13.5, "Codex 账号管理", 12., false, white);
+                text(152., 13.5, &total_title, 10.5, false, 0xb8b8c4);
                 let drag = ui.interact(
                     rect(0., 0., width - 132., 27.),
                     Id::new("drag"),
@@ -1810,6 +2081,7 @@ impl eframe::App for Desk {
             if self.rx.is_none()
                 && self.enroll_rx.is_none()
                 && self.quota_rx.is_none()
+                && self.usage_rx.is_none()
                 && !self.shot
             {
                 self.shot = true;

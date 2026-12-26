@@ -27,8 +27,23 @@ pub struct Entry {
     pub error: Option<String>,
     pub refreshing: bool,
 }
+#[derive(Clone, Debug)]
+pub struct Usage {
+    pub lifetime: Option<u64>,
+    pub daily: Vec<(String, u64)>,
+}
+#[derive(Clone, Debug)]
+pub struct UsageEntry {
+    pub usage: Option<Usage>,
+    pub error: Option<String>,
+    pub refreshing: bool,
+}
 pub enum Event {
     Result(String, R<Snapshot>),
+    Done,
+}
+pub enum UsageEvent {
+    Result(String, R<Usage>),
     Done,
 }
 pub fn spawn(
@@ -51,6 +66,29 @@ pub fn spawn(
             }
         }
         let _ = tx.send(Event::Done);
+    });
+    (rx, cancel, worker)
+}
+pub fn spawn_usage(
+    ids: Vec<String>,
+) -> (
+    mpsc::Receiver<UsageEvent>,
+    mpsc::Sender<()>,
+    thread::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let (cancel, stop) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        for id in ids {
+            if cancelled(&stop) {
+                break;
+            }
+            let result = read_usage(&id, &stop);
+            if tx.send(UsageEvent::Result(id, result)).is_err() {
+                break;
+            }
+        }
+        let _ = tx.send(UsageEvent::Done);
     });
     (rx, cancel, worker)
 }
@@ -90,6 +128,29 @@ fn parse(value: &Value) -> R<Snapshot> {
         allowed: value["ordinaryUsageAllowed"].as_bool(),
         fetched: now(),
     })
+}
+fn parse_usage(value: &Value) -> R<Usage> {
+    let summary = &value["summary"];
+    if !summary.is_object() {
+        return Err("服务端未返回 Token 用量数据".into());
+    }
+    let daily = value["dailyUsageBuckets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| {
+            let date = bucket["startDate"].as_str()?.trim();
+            if date.is_empty() {
+                return None;
+            }
+            Some((date.to_owned(), bucket["tokens"].as_u64()?))
+        })
+        .collect::<Vec<_>>();
+    let lifetime = summary["lifetimeTokens"].as_u64();
+    if lifetime.is_none() && daily.is_empty() {
+        return Err("服务端未返回可用 Token 数量".into());
+    }
+    Ok(Usage { lifetime, daily })
 }
 fn window_label(window: &Window, fallback: &str) -> String {
     match window.minutes {
@@ -336,6 +397,28 @@ fn read(id: &str, stop: &mpsc::Receiver<()>) -> R<Snapshot> {
     }
     parse(&result?)
 }
+fn read_usage(id: &str, stop: &mpsc::Receiver<()>) -> R<Usage> {
+    let (auth, original) = vault::usage_material(id)?;
+    let home = Home::new(&auth)?;
+    let mut client = Client::new(&home.path)?;
+    client.rpc(
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"sessiondesk-usage","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
+        stop,
+    )?;
+    let account = client.rpc(2, "account/read", json!({"refreshToken":false}), stop)?;
+    if parse_account_read(&account)?.id != id {
+        return Err("Token 查询账号身份不符".into());
+    }
+    let result = client.rpc(3, "account/usage/read", json!({}), stop);
+    if let Ok(updated) = fs::read(home.path.join("auth.json")) {
+        if updated.as_slice() != auth.as_slice() {
+            let _ = vault::update_usage_auth(id, &original, &updated);
+        }
+    }
+    parse_usage(&result?)
+}
 pub fn check() -> Value {
     let before = vault::home()
         .ok()
@@ -358,6 +441,9 @@ pub fn check() -> Value {
 pub fn empty_entries() -> HashMap<String, Entry> {
     HashMap::new()
 }
+pub fn empty_usage_entries() -> HashMap<String, UsageEntry> {
+    HashMap::new()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +453,16 @@ mod tests {
         assert_eq!(snapshot.primary.as_ref().unwrap().remaining, 53);
         assert!(snapshot.summary().contains("每周 剩余 93%"));
         assert_eq!(snapshot.credits_label(), "积分：0");
+    }
+    #[test]
+    fn token_usage_keeps_real_daily_values() {
+        let usage = parse_usage(&json!({
+            "summary":{"lifetimeTokens":12345},
+            "dailyUsageBuckets":[{"startDate":"2026-12-25","tokens":42}]
+        }))
+        .unwrap();
+        assert_eq!(usage.lifetime, Some(12345));
+        assert_eq!(usage.daily, vec![("2026-12-25".into(), 42)]);
     }
     #[test]
     fn missing_credits_and_window_are_not_zero() {
