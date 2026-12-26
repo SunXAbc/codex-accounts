@@ -1916,13 +1916,13 @@ impl eframe::App for Desk {
                 }
                 let (open_source, source_hover, source_down) = hit(
                     ui,
-                    rect(114., 646., 728., 30.),
+                    rect(114., 620., 728., 30.),
                     true,
                     "打开 GitHub 开源项目",
                 );
                 fill(
                     114.,
-                    646.,
+                    620.,
                     728.,
                     30.,
                     7,
@@ -1936,7 +1936,7 @@ impl eframe::App for Desk {
                 );
                 text(
                     131.,
-                    661.,
+                    635.,
                     "开源项目  ·  github.com/SunXAbc/codex-accounts",
                     11.,
                     false,
