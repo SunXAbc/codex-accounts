@@ -155,7 +155,7 @@ fn checked(bytes: &[u8], id: &str) -> R<()> {
     }
     Ok(())
 }
-fn atomic(path: &Path, bytes: &[u8]) -> R<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> R<()> {
     fs::create_dir_all(path.parent().ok_or("路径异常")?).map_err(|_| "无法创建保存目录")?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut f = fs::File::create(&tmp).map_err(|_| "无法创建临时文件")?;
@@ -435,11 +435,11 @@ fn restore_transaction<T>(
     }
     result
 }
-struct Lock {
+pub(crate) struct Lock {
     _file: fs::File,
 }
 impl Lock {
-    fn acquire() -> R<Self> {
+    pub(crate) fn acquire() -> R<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         fs::create_dir_all(dir()).map_err(|_| "无法创建目录")?;
         let file = fs::OpenOptions::new()

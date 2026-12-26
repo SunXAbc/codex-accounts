@@ -26,3 +26,6 @@ PLANS.md
 
 /usage-probes/
 usage-check.json
+
+notes.json
+notes.*.tmp

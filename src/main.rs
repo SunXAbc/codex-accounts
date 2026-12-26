@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod enroll;
+mod notes;
 mod quota;
+mod speed;
 mod stats;
 mod transfer;
 mod vault;
@@ -390,6 +392,8 @@ fn book_test() {
     fs::remove_file(path).unwrap();
 }
 struct Desk {
+    notes: notes::Notes,
+    speed: speed::Monitor,
     quotas: std::collections::HashMap<String, quota::Entry>,
     quota_rx: Option<mpsc::Receiver<quota::Event>>,
     quota_cancel: Option<mpsc::Sender<()>>,
@@ -1000,6 +1004,8 @@ impl Desk {
             .filter_map(|(id, _, _)| vault::saved_email(id).map(|email| (id.clone(), email)))
             .collect();
         let mut app = Self {
+            notes: notes::Notes::load(),
+            speed: Default::default(),
             quotas: quota::empty_entries(),
             quota_rx: None,
             quota_cancel: None,
@@ -1064,6 +1070,7 @@ fn font(n: f32, b: bool) -> FontId {
 impl eframe::App for Desk {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         update_corners(frame);
+        self.speed.poll(ctx);
         self.poll_quotas(ctx);
         ctx.request_repaint_after(Duration::from_secs(60));
         if (self.quota_pending || self.quota_last.elapsed() >= Duration::from_secs(300))
@@ -1142,7 +1149,7 @@ impl eframe::App for Desk {
             .frame(Frame::NONE.fill(col(0x19191f)))
             .show(ctx, |ui| {
                 let width = ui.max_rect().width();
-                let offset = vec2(((width - 890.) / 2.).max(0.), 27.);
+                let offset = vec2(((width - 1040.) / 2.).max(0.), 27.);
                 let p = ui.painter().clone();
                 let white = 0xf2f2f6;
                 let mid = 0xaaaab6;
@@ -1222,7 +1229,7 @@ impl eframe::App for Desk {
                     clicked
                 };
                 let toggle = |ui: &mut Ui, y, on: bool, ok, tip: &str| {
-                    let r = rect(774., y - 12., 46., 24.);
+                    let r = rect(924., y - 12., 46., 24.);
                     let (click, h, _) = hit(ui, r, ok, tip);
                     let v = ctx.animate_bool_with_time(
                         Id::new(("slide", self.tab, y as i32)),
@@ -1230,7 +1237,7 @@ impl eframe::App for Desk {
                         0.14,
                     );
                     fill(
-                        774.,
+                        924.,
                         y - 12.,
                         46.,
                         24.,
@@ -1244,7 +1251,7 @@ impl eframe::App for Desk {
                         },
                     );
                     p.circle_filled(
-                        pos2(786. + 22. * v, y),
+                        pos2(936. + 22. * v, y),
                         9.,
                         col(if on {
                             0x17181e
@@ -1256,14 +1263,14 @@ impl eframe::App for Desk {
                     );
                     click
                 };
-                fill(13., 14., 57., 640., 19, 0x111218);
-                fill(83., 14., 794., 640., 20, dark);
-                fill(83., 14., 794., 90., 20, 0x1d1e24);
+                fill(13., 14., 57., 680., 19, 0x111218);
+                fill(83., 14., 944., 680., 20, dark);
+                fill(83., 14., 944., 90., 20, 0x1d1e24);
                 let mut mesh = Mesh::default();
                 for (x, y, c) in [
                     (83., 45., 0x1d1e24),
-                    (877., 45., 0x1d1e24),
-                    (877., 145., dark),
+                    (1027., 45., 0x1d1e24),
+                    (1027., 145., dark),
                     (83., 145., dark),
                 ] {
                     mesh.colored_vertex(pos2(x, y), col(c))
@@ -1274,8 +1281,8 @@ impl eframe::App for Desk {
                 if let Some((start, msg)) = &self.notice {
                     let elapsed = start.elapsed();
                     if elapsed < Duration::from_millis(3600) {
-                        fill(274., 593., 412., 34., 8, 0x34343e);
-                        center(480., 610., msg, 13., true, white);
+                        fill(349., 633., 412., 34., 8, 0x34343e);
+                        center(555., 650., msg, 13., true, white);
                         ctx.request_repaint_after(Duration::from_millis(3600) - elapsed);
                     }
                 }
@@ -1283,12 +1290,12 @@ impl eframe::App for Desk {
                 let busy =
                     self.rx.is_some() || self.enroll_rx.is_some() || self.transfer_rx.is_some();
                 if self.enroll_rx.is_some() {
-                    fill(114., 588., 730., 45., 8, 0x292a32);
-                    text(130., 610., &self.enroll_stage, 13., false, white);
+                    fill(114., 628., 880., 45., 8, 0x292a32);
+                    text(130., 650., &self.enroll_stage, 13., false, white);
                     if btn(
                         ui,
-                        728.,
-                        610.,
+                        878.,
+                        650.,
                         100.,
                         if self.enroll_cancelling {
                             "正在取消"
@@ -1305,17 +1312,17 @@ impl eframe::App for Desk {
                         self.enroll_cancelling = true;
                     }
                 } else if let Some(error) = self.enroll_error.clone() {
-                    fill(114., 570., 730., 65., 8, 0x292a32);
+                    fill(114., 610., 880., 65., 8, 0x292a32);
                     let galley = p.layout(error, font(12., false), col(0xffc8c8), 565.);
-                    p.galley(pos2(130., 583.), galley, col(0xffc8c8));
-                    if btn(ui, 728., 602., 100., "知道了", 0, true) {
+                    p.galley(pos2(130., 623.), galley, col(0xffc8c8));
+                    if btn(ui, 878., 642., 100., "知道了", 0, true) {
                         self.enroll_error = None;
                     }
                 } else if let Some(message) = self.transfer_status.clone() {
-                    fill(114., 570., 730., 65., 8, 0x292a32);
+                    fill(114., 610., 880., 65., 8, 0x292a32);
                     let galley = p.layout(message, font(12., false), col(0xdddded), 565.);
-                    p.galley(pos2(130., 583.), galley, col(0xdddded));
-                    if self.transfer_rx.is_none() && btn(ui, 728., 602., 100., "知道了", 0, true)
+                    p.galley(pos2(130., 623.), galley, col(0xdddded));
+                    if self.transfer_rx.is_none() && btn(ui, 878., 642., 100., "知道了", 0, true)
                     {
                         self.transfer_status = None;
                     }
@@ -1451,7 +1458,7 @@ impl eframe::App for Desk {
                         }
                     }
                 }
-                center(42., 623., env!("CARGO_PKG_VERSION"), 11., false, dim);
+                center(42., 639., env!("CARGO_PKG_VERSION"), 11., false, dim);
                 let pages = book.len().div_ceil(PAGE_SIZE).max(1);
                 self.page = self.page.min(pages - 1);
                 let mut prefs = self.prefs;
@@ -1472,11 +1479,11 @@ impl eframe::App for Desk {
                         white,
                     );
                     if state.is_some_and(|a| book.iter().any(|x| x.0 == a.id)) {
-                        text(752., 58., "已在列表中", 13., false, mid);
+                        text(902., 58., "已在列表中", 13., false, mid);
                     } else {
                         save |= btn(
                             ui,
-                            714.,
+                            864.,
                             58.,
                             130.,
                             "保存当前账号",
@@ -1484,7 +1491,7 @@ impl eframe::App for Desk {
                             !busy && state.is_some() && self.book.is_ok(),
                         );
                     }
-                    fill(113., 97., 731., 1., 0, line);
+                    fill(113., 97., 881., 1., 0, line);
                     text(
                         114.,
                         118.,
@@ -1493,38 +1500,39 @@ impl eframe::App for Desk {
                         false,
                         mid,
                     );
-                    text(771., 118., "切换", 12., false, mid);
+                    text(921., 118., "切换", 12., false, mid);
                     if pages > 1 {
-                        if btn(ui, 400., 118., 66., "上一页", 0, self.page > 0) {
+                        if btn(ui, 475., 118., 66., "上一页", 0, self.page > 0) {
                             self.confirm = None;
                             self.page -= 1
                         }
                         center(
-                            497.,
+                            572.,
                             118.,
                             &format!("{} / {}", self.page + 1, pages),
                             12.,
                             false,
                             mid,
                         );
-                        if btn(ui, 530., 118., 66., "下一页", 0, self.page + 1 < pages) {
+                        if btn(ui, 605., 118., 66., "下一页", 0, self.page + 1 < pages) {
                             self.confirm = None;
                             self.page += 1
                         }
                     }
                     for i in 0..PAGE_SIZE {
                         let idx = self.page * PAGE_SIZE + i;
-                        let y = 163. + i as f32 * 70.;
+                        let y = 166. + i as f32 * 76.;
                         let Some((id, name, stamp)) = book.get(idx) else {
                             continue;
                         };
                         let current = state.is_some_and(|s| s.id == *id);
                         let listed = vault::has(id);
                         if current {
-                            fill(110., y - 27., 737., 66., 9, 0x191a20);
+                            fill(110., y - 27., 887., 66., 9, 0x191a20);
                             fill(111., y - 10., 3., 20., 2, white)
                         }
                         center(140., y, &format!("{:02}", idx + 1), 12., false, mid);
+                        self.notes.row(ui, &p, offset, id, self.emails.get(id).unwrap_or(name), y);
                         let caption = if current {
                             state.unwrap().label.as_str()
                         } else {
@@ -1638,8 +1646,8 @@ impl eframe::App for Desk {
                             .map(|entry| entry.amount_label())
                             .unwrap_or_else(|| "待查询".into());
                         let token_text = format!("{}    ·    Token {}", credits, token_label);
-                        p.with_clip_rect(rect(516., y + 16., 320., 20.)).text(
-                            pos2(516., y + 25.),
+                        p.with_clip_rect(rect(666., y + 16., 320., 20.)).text(
+                            pos2(666., y + 25.),
                             Align2::LEFT_CENTER,
                             &token_text,
                             font(10.5, false),
@@ -1655,7 +1663,7 @@ impl eframe::App for Desk {
                             .map(|entry| entry.tooltip())
                             .unwrap_or_else(|| "尚未查询该账号 Token 用量".into());
                         ui.interact(
-                            rect(516., y + 16., 320., 23.).translate(offset),
+                            rect(666., y + 16., 320., 23.).translate(offset),
                             Id::new(("token-hint", id)),
                             Sense::hover(),
                         )
@@ -1663,17 +1671,17 @@ impl eframe::App for Desk {
                             RichText::new(format!("{credits}\n{token_tip}")).font(font(12., false)),
                         );
                         if current {
-                            save |= btn(ui, 587., y, 66., "保存", 0, !busy)
-                        } else if btn(ui, 587., y, 66., "预登录", 0, !busy) {
+                            save |= btn(ui, 737., y, 66., "保存", 0, !busy)
+                        } else if btn(ui, 737., y, 66., "预登录", 0, !busy) {
                             login_request = Some((id.clone(), name.clone()));
                         }
-                        if btn(ui, 516., y, 60., "导出", 0, !busy && listed) {
+                        if btn(ui, 666., y, 60., "导出", 0, !busy && listed) {
                             export_request = Some(id.clone());
                         }
                         let ask = self.confirm.as_ref() == Some(id);
                         if btn(
                             ui,
-                            664.,
+                            814.,
                             y,
                             86.,
                             if ask { "确认删除" } else { "删除" },
@@ -1688,7 +1696,7 @@ impl eframe::App for Desk {
                             }
                         }
                         if !current && !listed {
-                            if btn(ui, 760., y, 78., "登录", 1, !busy) {
+                            if btn(ui, 910., y, 78., "登录", 1, !busy) {
                                 login_request = Some((id.clone(), name.clone()));
                             }
                         } else if toggle(
@@ -1706,9 +1714,9 @@ impl eframe::App for Desk {
                         }
                     }
                     if book.is_empty() {
-                        center(478., 344., "还没有保存账号", 15., true, mid);
+                        center(553., 344., "还没有保存账号", 15., true, mid);
                         center(
-                            478.,
+                            553.,
                             374.,
                             "点击左上角 ＋，提前登录下一个账号",
                             13.,
@@ -1735,7 +1743,7 @@ impl eframe::App for Desk {
                         if toggle(ui, y, prefs[i], true, title) {
                             prefs[i] = !prefs[i]
                         }
-                        fill(114., y + 42., 728., 1., 0, line);
+                        fill(114., y + 42., 878., 1., 0, line);
                     }
                     text(
                         130.,
@@ -1759,7 +1767,7 @@ impl eframe::App for Desk {
                     self.stats_page = self.stats_page.min(pages - 1);
                     if btn(
                         ui,
-                        628.,
+                        703.,
                         47.,
                         92.,
                         "更早日期",
@@ -1768,7 +1776,7 @@ impl eframe::App for Desk {
                     ) {
                         self.stats_page += 1;
                     }
-                    if btn(ui, 732., 47., 92., "更新日期", 0, self.stats_page > 0) {
+                    if btn(ui, 807., 47., 92., "更新日期", 0, self.stats_page > 0) {
                         self.stats_page -= 1;
                     }
                     if daily.is_empty() {
@@ -1781,11 +1789,11 @@ impl eframe::App for Desk {
                         } else {
                             "服务端未返回每日 Token 数据"
                         };
-                        center(478., 265., message, 14., true, mid);
+                        center(553., 265., message, 14., true, mid);
                     } else {
                         let shown = &daily[stats::chart_range(daily.len(), self.stats_page)];
                         let peak = shown.iter().map(|(_, tokens)| *tokens).max().unwrap_or(0);
-                        let left = 145.;
+                        let left = 220.;
                         let top = 125.;
                         let width = 665.;
                         let height = 245.;
@@ -1853,7 +1861,7 @@ impl eframe::App for Desk {
                             mid,
                         );
                         text(
-                            145.,
+                            220.,
                             390.,
                             &format!(
                                 "{} — {}  ·  第 {}/{} 页  ·  每页最多 14 个有记录日期",
@@ -1868,7 +1876,7 @@ impl eframe::App for Desk {
                         );
                     }
                     text(
-                        145.,
+                        220.,
                         418.,
                         &format!(
                             "每日数据：{}/{} 个账号  ·  查询失败 {} 个{}",
@@ -1886,13 +1894,13 @@ impl eframe::App for Desk {
                         mid,
                     );
                     ui.interact(
-                        rect(140., 404., 680., 30.).translate(offset),
+                        rect(215., 404., 680., 30.).translate(offset),
                         Id::new("token-summary"),
                         Sense::hover(),
                     )
                     .on_hover_text(RichText::new(summary.tooltip()).font(font(12., false)));
                     text(
-                        145.,
+                        220.,
                         450.,
                         "账号累计 Token（悬停查看完整数值）",
                         12.,
@@ -1903,7 +1911,7 @@ impl eframe::App for Desk {
                     self.stats_accounts_page = self.stats_accounts_page.min(account_pages - 1);
                     if btn(
                         ui,
-                        628.,
+                        703.,
                         450.,
                         92.,
                         "上一页",
@@ -1914,7 +1922,7 @@ impl eframe::App for Desk {
                     }
                     if btn(
                         ui,
-                        732.,
+                        807.,
                         450.,
                         92.,
                         "下一页",
@@ -1935,22 +1943,22 @@ impl eframe::App for Desk {
                             .map(|e| e.amount_label())
                             .unwrap_or_else(|| "待查询".into());
                         let email = self.emails.get(id).map(String::as_str).unwrap_or(label);
-                        p.with_clip_rect(rect(150., y - 12., 430., 24.)).text(
-                            pos2(150., y),
+                        p.with_clip_rect(rect(225., y - 12., 430., 24.)).text(
+                            pos2(225., y),
                             Align2::LEFT_CENTER,
                             email,
                             font(11.5, false),
                             col(mid),
                         );
                         p.text(
-                            pos2(810., y),
+                            pos2(885., y),
                             Align2::RIGHT_CENTER,
                             amount,
                             font(11.5, false),
                             col(white),
                         );
                         ui.interact(
-                            rect(145., y - 12., 675., 24.).translate(offset),
+                            rect(220., y - 12., 675., 24.).translate(offset),
                             Id::new(("account-tokens", id)),
                             Sense::hover(),
                         )
@@ -1978,14 +1986,14 @@ impl eframe::App for Desk {
                 if footer_available {
                     let (open_source, source_hover, source_down) = hit(
                         ui,
-                        rect(114., 620., 728., 30.),
+                        rect(114., 624., 878., 30.),
                         true,
                         "打开 GitHub 开源项目",
                     );
                     fill(
                         114.,
-                        620.,
-                        728.,
+                        624.,
+                        878.,
                         30.,
                         7,
                         if source_down {
@@ -1996,9 +2004,9 @@ impl eframe::App for Desk {
                             0x1a1b21
                         },
                     );
-                    text(
-                        131.,
-                        635.,
+                    center(
+                        553.,
+                        639.,
                         "开源项目  ·  github.com/SunXAbc/codex-accounts",
                         11.,
                         false,
@@ -2061,6 +2069,7 @@ impl eframe::App for Desk {
                         Ok(()) => {
                             a.remove(i);
                             self.commit(a, "已删除账号及加密登录快照。");
+                            if self.book.as_ref().is_ok_and(|rows| !rows.iter().any(|r| r.0==id)) && self.notes.remove(&id).is_err(){self.notify("账号已删除，备注清理失败");}
                         }
                         Err(e) => self.notify(&e),
                     }
@@ -2113,11 +2122,15 @@ impl eframe::App for Desk {
                     "Codex 账号管理 · {}",
                     summary.title()
                 )));
+                p.text(pos2(width-154.,13.5),Align2::RIGHT_CENTER,self.speed.label(),font(10.5,false),col(mid));
                 let drag = ui.interact(
                     rect(0., 0., width - 132., 27.),
                     Id::new("drag"),
                     Sense::click_and_drag(),
                 );
+                if drag.hovered() && ctx.pointer_hover_pos().is_some_and(|pt|pt.x>width-415.) {
+                    drag.clone().on_hover_text(RichText::new("本机最近完成的一轮对话，输出 Token 增量除以整轮耗时，包含工具调用和等待时间。与账号列表无关。").font(font(12.,false)));
+                }
                 if drag.double_clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized))
                 } else if drag.drag_started() {
@@ -2166,6 +2179,7 @@ impl eframe::App for Desk {
             });
 
         self.add_account_dialog(ctx);
+        self.notes.dialog(ctx);
         if env::args().any(|a| a == "--preview") {
             ctx.request_repaint_after(Duration::from_millis(80));
             if self.rx.is_none()
@@ -2380,7 +2394,7 @@ fn main() -> eframe::Result {
                     height: 64,
                 })
                 .with_decorations(false)
-                .with_inner_size([890., 695.])
+                .with_inner_size([1040., 735.])
                 .with_resizable(false),
             ..Default::default()
         },
