@@ -1914,6 +1914,40 @@ impl eframe::App for Desk {
                         text(x, y, &format!("{}    {}", label, amount), 12., false, white);
                     }
                 }
+                let (open_source, source_hover, source_down) = hit(
+                    ui,
+                    rect(114., 646., 728., 30.),
+                    true,
+                    "打开 GitHub 开源项目",
+                );
+                fill(
+                    114.,
+                    646.,
+                    728.,
+                    30.,
+                    7,
+                    if source_down {
+                        0x454652
+                    } else if source_hover {
+                        0x292a35
+                    } else {
+                        0x1a1b21
+                    },
+                );
+                text(
+                    131.,
+                    661.,
+                    "开源项目  ·  github.com/SunXAbc/codex-accounts",
+                    11.,
+                    false,
+                    if source_hover { 0xd8d8e4 } else { dim },
+                );
+                if open_source {
+                    ctx.open_url(OpenUrl {
+                        url: "https://github.com/SunXAbc/codex-accounts".into(),
+                        new_tab: true,
+                    });
+                }
                 if self.book.is_err() {
                     text(114., 616., "列表读取失败，已暂停保存", 13., true, 0xffaaaa);
                 }
