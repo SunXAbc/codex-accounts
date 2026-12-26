@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "sessiondesk"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "eframe",
  "raw-window-handle",

@@ -30,7 +30,8 @@ pub struct Entry {
 #[derive(Clone, Debug)]
 pub struct Usage {
     pub lifetime: Option<u64>,
-    pub daily: Vec<(String, u64)>,
+    pub daily: Option<Vec<(String, u64)>>,
+    pub fetched: u64,
 }
 #[derive(Clone, Debug)]
 pub struct UsageEntry {
@@ -40,10 +41,7 @@ pub struct UsageEntry {
 }
 pub enum Event {
     Result(String, R<Snapshot>),
-    Done,
-}
-pub enum UsageEvent {
-    Result(String, R<Usage>),
+    Usage(String, R<Usage>),
     Done,
 }
 pub fn spawn(
@@ -60,35 +58,14 @@ pub fn spawn(
             if cancelled(&stop) {
                 break;
             }
-            let result = read(&id, &stop);
-            if tx.send(Event::Result(id, result)).is_err() {
+            let (limits, usage) = read_account(&id, &stop);
+            if tx.send(Event::Result(id.clone(), limits)).is_err()
+                || tx.send(Event::Usage(id, usage)).is_err()
+            {
                 break;
             }
         }
         let _ = tx.send(Event::Done);
-    });
-    (rx, cancel, worker)
-}
-pub fn spawn_usage(
-    ids: Vec<String>,
-) -> (
-    mpsc::Receiver<UsageEvent>,
-    mpsc::Sender<()>,
-    thread::JoinHandle<()>,
-) {
-    let (tx, rx) = mpsc::channel();
-    let (cancel, stop) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        for id in ids {
-            if cancelled(&stop) {
-                break;
-            }
-            let result = read_usage(&id, &stop);
-            if tx.send(UsageEvent::Result(id, result)).is_err() {
-                break;
-            }
-        }
-        let _ = tx.send(UsageEvent::Done);
     });
     (rx, cancel, worker)
 }
@@ -134,23 +111,103 @@ fn parse_usage(value: &Value) -> R<Usage> {
     if !summary.is_object() {
         return Err("服务端未返回 Token 用量数据".into());
     }
-    let daily = value["dailyUsageBuckets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|bucket| {
-            let date = bucket["startDate"].as_str()?.trim();
-            if date.is_empty() {
-                return None;
+    let daily = if value["dailyUsageBuckets"].is_null() {
+        None
+    } else {
+        let mut dates = std::collections::BTreeMap::new();
+        for bucket in value["dailyUsageBuckets"]
+            .as_array()
+            .ok_or("每日 Token 数据格式异常")?
+        {
+            let date = bucket["startDate"]
+                .as_str()
+                .filter(|d| valid_date(d))
+                .ok_or("每日 Token 日期异常")?;
+            let tokens = bucket["tokens"].as_u64().ok_or("每日 Token 数量异常")?;
+            if dates.insert(date.to_owned(), tokens).is_some() {
+                return Err("每日 Token 日期重复，未累加重复记录".into());
             }
-            Some((date.to_owned(), bucket["tokens"].as_u64()?))
-        })
-        .collect::<Vec<_>>();
+        }
+        Some(dates.into_iter().collect::<Vec<_>>())
+    };
     let lifetime = summary["lifetimeTokens"].as_u64();
-    if lifetime.is_none() && daily.is_empty() {
+    if lifetime.is_none() && daily.is_none() {
         return Err("服务端未返回可用 Token 数量".into());
     }
-    Ok(Usage { lifetime, daily })
+    Ok(Usage {
+        lifetime,
+        daily,
+        fetched: now(),
+    })
+}
+fn valid_date(date: &str) -> bool {
+    let b = date.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b.iter()
+            .enumerate()
+            .any(|(i, c)| i != 4 && i != 7 && !c.is_ascii_digit())
+    {
+        return false;
+    }
+    let year: u32 = date[..4].parse().unwrap_or(0);
+    let month: usize = date[5..7].parse().unwrap_or(0);
+    let day: u32 = date[8..].parse().unwrap_or(0);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    year > 0 && (1..=12).contains(&month) && day > 0 && day <= days[month - 1]
+}
+impl UsageEntry {
+    pub fn amount_label(&self) -> String {
+        let status = if self.error.is_some() {
+            " · 上次值"
+        } else if self.refreshing {
+            " · 更新中"
+        } else {
+            ""
+        };
+        if let Some(value) = self.usage.as_ref().and_then(|u| u.lifetime) {
+            format!("{}{}", format_tokens(value), status)
+        } else if self.refreshing {
+            "读取中…".into()
+        } else if self.error.is_some() {
+            "不可用".into()
+        } else {
+            "未返回".into()
+        }
+    }
+    pub fn tooltip(&self) -> String {
+        let mut lines = vec!["账号累计 Token（服务端统计，可能延迟更新）".to_owned()];
+        if let Some(usage) = &self.usage {
+            if let Some(tokens) = usage.lifetime {
+                lines.push(format!("累计：{tokens} Token"));
+            }
+            lines.push(format!("{}读取", age(usage.fetched)));
+            if usage.daily.is_none() {
+                lines.push("服务端未返回每日记录".into());
+            }
+        }
+        if let Some(error) = &self.error {
+            lines.push(format!("刷新失败：{error}"));
+        } else if self.refreshing {
+            lines.push("正在更新".into());
+        }
+        lines.join("\n")
+    }
 }
 fn window_label(window: &Window, fallback: &str) -> String {
     match window.minutes {
@@ -332,10 +389,10 @@ impl Client {
                             "登录状态失效，请预登录此账号"
                         } else if text.contains("429") {
                             "查询过于频繁，请稍后刷新"
-                        } else if error["code"] == -32601 {
-                            "当前 Codex 版本不支持额度查询"
+                        } else if error["code"] == -32601 || text.contains("unknown variant") {
+                            "当前 Codex 版本不支持此项用量查询"
                         } else {
-                            "暂时无法读取额度，请稍后刷新"
+                            "暂时无法读取用量，请稍后刷新"
                         }
                         .into());
                     }
@@ -372,52 +429,49 @@ impl Drop for Client {
         }
     }
 }
-fn read(id: &str, stop: &mpsc::Receiver<()>) -> R<Snapshot> {
-    let (auth, original) = vault::usage_material(id)?;
-    let home = Home::new(&auth)?;
-    let mut client = Client::new(&home.path)?;
-    client.rpc(1,"initialize",json!({"clientInfo":{"name":"sessiondesk-usage","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),stop)?;
-    client.rpc(0, "initialized", json!({}), stop)?;
-    let account = client.rpc(2, "account/read", json!({"refreshToken":false}), stop)?;
-    if parse_account_read(&account)?.id != id {
-        return Err("查询账号身份不符，未显示额度".into());
-    }
-    let result = client.rpc(
-        3,
-        "account/rateLimits/read",
-        json!({"excludeResetCreditDetails":true}),
-        stop,
-    );
-    // The official client can refresh its token during a read. Persist only
-    // this account's new snapshot and only if the original hasn't changed.
-    if let Ok(updated) = fs::read(home.path.join("auth.json")) {
-        if updated.as_slice() != auth.as_slice() {
-            let _ = vault::update_usage_auth(id, &original, &updated);
+// Use one verified client per account so the rate-limit and token reads cannot
+// race to refresh the same saved credentials.
+fn read_account(id: &str, stop: &mpsc::Receiver<()>) -> (R<Snapshot>, R<Usage>) {
+    let run = || -> R<(R<Snapshot>, R<Usage>)> {
+        let (auth, original) = vault::usage_material(id)?;
+        let home = Home::new(&auth)?;
+        let mut client = Client::new(&home.path)?;
+        let result = (|| {
+            client.rpc(1, "initialize", json!({"clientInfo":{"name":"sessiondesk-usage","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), stop)?;
+            client.rpc(0, "initialized", json!({}), stop)?;
+            let account = client.rpc(2, "account/read", json!({"refreshToken":false}), stop)?;
+            if parse_account_read(&account)?.id != id {
+                return Err("查询账号身份不符，未显示用量".into());
+            }
+            let limits = client
+                .rpc(
+                    3,
+                    "account/rateLimits/read",
+                    json!({"excludeResetCreditDetails":true}),
+                    stop,
+                )
+                .and_then(|v| parse(&v));
+            let usage = if cancelled(stop) {
+                Err("Token 查询已取消".into())
+            } else {
+                client
+                    .rpc(4, "account/usage/read", json!({}), stop)
+                    .and_then(|v| parse_usage(&v))
+            };
+            Ok((limits, usage))
+        })();
+        // Persist refreshed credentials even if one of the read endpoints fails.
+        if let Ok(updated) = fs::read(home.path.join("auth.json")) {
+            if updated.as_slice() != auth.as_slice() {
+                let _ = vault::update_usage_auth(id, &original, &updated);
+            }
         }
+        result
+    };
+    match run() {
+        Ok(result) => result,
+        Err(error) => (Err(error.clone()), Err(error)),
     }
-    parse(&result?)
-}
-fn read_usage(id: &str, stop: &mpsc::Receiver<()>) -> R<Usage> {
-    let (auth, original) = vault::usage_material(id)?;
-    let home = Home::new(&auth)?;
-    let mut client = Client::new(&home.path)?;
-    client.rpc(
-        1,
-        "initialize",
-        json!({"clientInfo":{"name":"sessiondesk-usage","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
-        stop,
-    )?;
-    let account = client.rpc(2, "account/read", json!({"refreshToken":false}), stop)?;
-    if parse_account_read(&account)?.id != id {
-        return Err("Token 查询账号身份不符".into());
-    }
-    let result = client.rpc(3, "account/usage/read", json!({}), stop);
-    if let Ok(updated) = fs::read(home.path.join("auth.json")) {
-        if updated.as_slice() != auth.as_slice() {
-            let _ = vault::update_usage_auth(id, &original, &updated);
-        }
-    }
-    parse_usage(&result?)
 }
 pub fn check() -> Value {
     let before = vault::home()
@@ -427,11 +481,18 @@ pub fn check() -> Value {
     let mut results = vec![];
     let (_tx, stop) = mpsc::channel();
     for (id, label, _) in book {
-        let result = read(&id, &stop);
-        results.push(match result {
-            Ok(snapshot) => json!({"label":label,"ok":true,"usage":snapshot.value()}),
-            Err(error) => json!({"label":label,"ok":false,"error":error}),
-        });
+        let (limits, usage) = read_account(&id, &stop);
+        let limits = match limits {
+            Ok(snapshot) => json!({"ok":true,"usage":snapshot.value()}),
+            Err(error) => json!({"ok":false,"error":error}),
+        };
+        let usage = match usage {
+            Ok(usage) => {
+                json!({"ok":true,"lifetimeTokens":usage.lifetime,"dailyUsageBuckets":usage.daily,"fetched":usage.fetched})
+            }
+            Err(error) => json!({"ok":false,"error":error}),
+        };
+        results.push(json!({"label":label,"limits":limits,"tokens":usage}));
     }
     let after = vault::home()
         .ok()
@@ -462,7 +523,61 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(usage.lifetime, Some(12345));
-        assert_eq!(usage.daily, vec![("2026-12-25".into(), 42)]);
+        assert_eq!(usage.daily, Some(vec![("2026-12-25".into(), 42)]));
+    }
+    #[test]
+    fn malformed_dates_and_duplicate_days_do_not_reach_the_chart() {
+        for date in [
+            "",
+            "x",
+            "短日期",
+            "2026-13-01",
+            "2026-02-29",
+            "0000-01-01",
+            "2026-12-25junk",
+        ] {
+            assert!(parse_usage(&json!({"summary":{"lifetimeTokens":10},"dailyUsageBuckets":[{"startDate":date,"tokens":1}]})).is_err(), "{date}");
+        }
+        assert!(valid_date("2024-02-29"));
+        assert!(!valid_date("1900-02-29"));
+        assert!(valid_date("2000-02-29"));
+        assert!(parse_usage(&json!({"summary":{"lifetimeTokens":10},"dailyUsageBuckets":[{"startDate":"2026-12-25","tokens":1},{"startDate":"2026-12-25","tokens":1}]})).is_err());
+    }
+    #[test]
+    fn unknown_counts_are_not_zero_and_daily_order_is_normalized() {
+        assert!(
+            parse_usage(&json!({"summary":{"lifetimeTokens":null},"dailyUsageBuckets":null}))
+                .is_err()
+        );
+        let usage =
+            parse_usage(&json!({"summary":{"lifetimeTokens":0},"dailyUsageBuckets":null})).unwrap();
+        assert_eq!(usage.lifetime, Some(0));
+        assert!(usage.daily.is_none());
+        let usage = parse_usage(&json!({"summary":{},"dailyUsageBuckets":[{"startDate":"2026-12-25","tokens":0},{"startDate":"2026-12-24","tokens":3}]})).unwrap();
+        assert_eq!(usage.daily.unwrap()[0].0, "2026-12-24");
+        assert!(
+            parse_usage(
+                &json!({"summary":{},"dailyUsageBuckets":[{"startDate":"2026-12-25","tokens":-1}]})
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn token_errors_finish_loading_and_preserve_last_value_explicitly() {
+        let mut entry = UsageEntry {
+            usage: None,
+            error: Some("offline".into()),
+            refreshing: false,
+        };
+        assert_eq!(entry.amount_label(), "不可用");
+        entry.usage = Some(Usage {
+            lifetime: Some(42),
+            daily: None,
+            fetched: 1,
+        });
+        assert!(entry.amount_label().contains("上次值"));
+        assert!(entry.tooltip().contains("offline"));
+        assert!(entry.tooltip().contains("42 Token"));
     }
     #[test]
     fn missing_credits_and_window_are_not_zero() {
