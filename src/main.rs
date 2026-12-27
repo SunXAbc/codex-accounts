@@ -391,6 +391,24 @@ fn book_test() {
     write_book(&vec![], &path).unwrap();
     fs::remove_file(path).unwrap();
 }
+fn settings(bytes: &[u8]) -> [bool; 5] {
+    let mut prefs = [false, true, true, false, false];
+    if let Ok(values) = serde_json::from_slice::<Vec<bool>>(bytes) {
+        if matches!(values.len(), 3 | 5) {
+            prefs[..values.len()].copy_from_slice(&values);
+        }
+    }
+    prefs
+}
+#[test]
+fn old_settings_never_enable_sending() {
+    assert_eq!(
+        settings(b"[true,false,true]"),
+        [true, false, true, false, false]
+    );
+    assert_eq!(settings(b"[true,true,true,true]")[3..], [false, false]);
+    assert_eq!(settings(b"[true,true,true,true,true]"), [true; 5]);
+}
 struct Desk {
     notes: notes::Notes,
     speed: speed::Monitor,
@@ -425,7 +443,7 @@ struct Desk {
     start: Instant,
     shot: bool,
     tab: usize,
-    prefs: [bool; 3],
+    prefs: [bool; 5],
     last: Instant,
     notice: Option<(Instant, String)>,
 }
@@ -460,7 +478,7 @@ impl Drop for Desk {
     }
 }
 impl Desk {
-    fn refresh_quotas(&mut self) {
+    fn refresh_quotas(&mut self, send: bool) {
         if self.quota_rx.is_some() {
             return;
         }
@@ -500,7 +518,7 @@ impl Desk {
                 })
                 .refreshing = true;
         }
-        let (rx, cancel, worker) = quota::spawn(ids);
+        let (rx, cancel, worker) = quota::spawn(ids, send);
         self.quota_pending = false;
         self.quota_rx = Some(rx);
         self.quota_cancel = Some(cancel);
@@ -533,6 +551,18 @@ impl Desk {
         for event in events {
             match event {
                 quota::Event::Result(id, result) => {
+                    if let Ok(snapshot) = &result {
+                        if let Some(m) = &snapshot.kickoff {
+                            if let Some((_, label, _)) = self
+                                .book
+                                .as_ref()
+                                .ok()
+                                .and_then(|b| b.iter().find(|x| x.0 == id))
+                            {
+                                self.log(&format!("{label} · {m}"));
+                            }
+                        }
+                    }
                     let entry = self.quotas.entry(id).or_insert(quota::Entry {
                         snapshot: None,
                         error: None,
@@ -801,7 +831,7 @@ impl Desk {
                 self.saving = true;
                 self.manual_refresh = false;
                 self.notify("正在保存当前登录账号…");
-                self.refresh(None);
+                self.refresh(None, false);
             } else if choice == 1 {
                 self.start_enroll(None);
             } else {
@@ -924,9 +954,9 @@ impl Desk {
             self.logs.remove(0);
         }
     }
-    fn refresh(&mut self, target: Option<String>) {
+    fn refresh(&mut self, target: Option<String>, send: bool) {
         if target.is_none() {
-            self.refresh_quotas();
+            self.refresh_quotas(send);
         } else {
             self.quota_pending = true;
         }
@@ -1045,13 +1075,13 @@ impl Desk {
                 .min(3),
             prefs: fs::read(dir().join("display.json"))
                 .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or([false, true, true]),
+                .map(|bytes| settings(&bytes))
+                .unwrap_or_else(|| settings(&[])),
             last: Instant::now(),
             notice: None,
         };
         app.log("已启动本机账号管理。");
-        app.refresh(None);
+        app.refresh(None, false);
         app
     }
 }
@@ -1078,7 +1108,7 @@ impl eframe::App for Desk {
             && self.enroll_rx.is_none()
             && self.transfer_rx.is_none()
         {
-            self.refresh_quotas();
+            self.refresh_quotas(false);
         }
         self.poll_transfer(ctx);
         self.poll_enroll(ctx);
@@ -1331,18 +1361,21 @@ impl eframe::App for Desk {
                 let ready = state.is_some_and(|s| s.supported);
                 let book = self.book.as_ref().cloned().unwrap_or_default();
 
+                let checking=busy||self.quota_rx.is_some();
                 let (manual, over, down) = hit(
                     ui,
                     rect(20., 336., 43., 42.),
-                    !busy,
-                    if busy {
+                    !checking,
+                    if checking {
                         "正在刷新…"
+                    } else if self.prefs[3] {
+                        "刷新并向符合条件的满额账号发送短消息"
                     } else {
                         "刷新账号状态和额度"
                     },
                 );
                 let mut refresh = manual;
-                if over || busy {
+                if over || checking {
                     fill(
                         21.,
                         337.,
@@ -1352,8 +1385,8 @@ impl eframe::App for Desk {
                         if down { 0x41414c } else { 0x292a32 },
                     )
                 }
-                let pen = Stroke::new(1.55_f32, col(if over || busy { white } else { mid }));
-                let turn = if busy {
+                let pen = Stroke::new(1.55_f32, col(if over || checking { white } else { mid }));
+                let turn = if checking {
                     ctx.request_repaint_after(Duration::from_millis(16));
                     self.last.elapsed().as_secs_f32() * 5.5
                 } else {
@@ -1596,7 +1629,7 @@ impl eframe::App for Desk {
                                     .map(|e| format!("\n刷新失败：{e}"))
                                     .unwrap_or_default();
                                 (
-                                    format!("{}{}", snapshot.summary(), stale),
+                                    format!("{}{}{}", snapshot.summary(), stale, snapshot.kickoff.as_deref().map(|m|format!(" · {m}")).unwrap_or_default()),
                                     if entry.error.is_some() {
                                         0xc9b887
                                     } else if snapshot.low() {
@@ -1604,7 +1637,7 @@ impl eframe::App for Desk {
                                     } else {
                                         0xa8c8ba
                                     },
-                                    format!("{}{}", snapshot.tooltip(), error),
+                                    format!("{}{}{}", snapshot.tooltip(), snapshot.kickoff.as_deref().map(|m|format!("\n{m}")).unwrap_or_default(), error),
                                 )
                             } else if let Some(error) = &entry.error {
                                 ("额度：暂不可用".into(), 0xc9b887, error.clone())
@@ -1733,6 +1766,8 @@ impl eframe::App for Desk {
                         ),
                         ("显示操作提示", "保存或删除后，在底部短暂提示结果"),
                         ("显示保存时间", "在账号标识旁显示上次保存时间"),
+                        ("手动刷新时尝试启动 5 小时窗口", "给符合条件的满额账号各发一条短消息，会消耗额度。每个账号 5 小时内最多尝试一次。"),
+                        ("定时刷新时也发送", "需同时开启定时刷新和上方开关。启动程序、添加账号、切换和默认后台查询只读取额度。"),
                     ]
                     .iter()
                     .enumerate()
@@ -1747,7 +1782,7 @@ impl eframe::App for Desk {
                     }
                     text(
                         130.,
-                        356.,
+                        523.,
                         "加号提前登录账号；点击切换开关时才会重启 Codex。",
                         13.,
                         false,
@@ -2025,7 +2060,7 @@ impl eframe::App for Desk {
                 if self.tab == 1 {
                     text(
                         130.,
-                        386.,
+                        551.,
                         if ready {
                             "登录状态使用 Windows 用户加密保存在本机。"
                         } else {
@@ -2042,6 +2077,10 @@ impl eframe::App for Desk {
                     ctx.request_repaint()
                 }
                 if prefs != self.prefs {
+                    if [0,3,4].iter().any(|&i| self.prefs[i] && !prefs[i]) {
+                        self.quota_cancel.take();
+                        self.quota_pending=true;
+                    }
                     self.prefs = prefs;
                     if fs::create_dir_all(dir())
                         .and_then(|_| {
@@ -2058,7 +2097,7 @@ impl eframe::App for Desk {
                 }
                 if prefs[0] {
                     ctx.request_repaint_after(Duration::from_secs(1));
-                    if self.last.elapsed().as_secs() >= 60 && !busy {
+                    if self.last.elapsed().as_secs() >= 60 && !checking {
                         refresh = true;
                     }
                 }
@@ -2096,7 +2135,7 @@ impl eframe::App for Desk {
                     if save && self.prefs[1] {
                         self.notice = Some((Instant::now(), "正在读取并保存当前账号…".into()));
                     }
-                    self.refresh(switch)
+                    self.refresh(switch, self.prefs[3] && (manual || (self.prefs[4] && !save)))
                 }
 
                 ctx.transform_layer_shapes(

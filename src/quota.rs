@@ -1,4 +1,5 @@
 use super::*;
+mod kickoff;
 use std::{
     collections::HashMap,
     path::Path,
@@ -20,6 +21,7 @@ pub struct Snapshot {
     pub unlimited_credits: bool,
     pub allowed: Option<bool>,
     pub fetched: u64,
+    pub kickoff: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -46,6 +48,7 @@ pub enum Event {
 }
 pub fn spawn(
     ids: Vec<String>,
+    send: bool,
 ) -> (
     mpsc::Receiver<Event>,
     mpsc::Sender<()>,
@@ -58,7 +61,7 @@ pub fn spawn(
             if cancelled(&stop) {
                 break;
             }
-            let (limits, usage) = read_account(&id, &stop);
+            let (limits, usage) = read_account(&id, &stop, send);
             if tx.send(Event::Result(id.clone(), limits)).is_err()
                 || tx.send(Event::Usage(id, usage)).is_err()
             {
@@ -104,6 +107,7 @@ fn parse(value: &Value) -> R<Snapshot> {
         unlimited_credits: credits["unlimited"] == true,
         allowed: value["ordinaryUsageAllowed"].as_bool(),
         fetched: now(),
+        kickoff: None,
     })
 }
 fn parse_usage(value: &Value) -> R<Usage> {
@@ -247,6 +251,9 @@ impl Snapshot {
     }
     pub fn tooltip(&self) -> String {
         let mut lines = vec![self.summary(), self.credits_label()];
+        if let Some(msg) = &self.kickoff {
+            lines.push(msg.clone());
+        }
         for (window, fallback) in [(&self.primary, "短期"), (&self.secondary, "长期")] {
             if let Some(window) = window {
                 let reset = match window.resets {
@@ -431,7 +438,7 @@ impl Drop for Client {
 }
 // Use one verified client per account so the rate-limit and token reads cannot
 // race to refresh the same saved credentials.
-fn read_account(id: &str, stop: &mpsc::Receiver<()>) -> (R<Snapshot>, R<Usage>) {
+fn read_account(id: &str, stop: &mpsc::Receiver<()>, send: bool) -> (R<Snapshot>, R<Usage>) {
     let run = || -> R<(R<Snapshot>, R<Usage>)> {
         let (auth, original) = vault::usage_material(id)?;
         let home = Home::new(&auth)?;
@@ -443,7 +450,7 @@ fn read_account(id: &str, stop: &mpsc::Receiver<()>) -> (R<Snapshot>, R<Usage>) 
             if parse_account_read(&account)?.id != id {
                 return Err("查询账号身份不符，未显示用量".into());
             }
-            let limits = client
+            let mut limits = client
                 .rpc(
                     3,
                     "account/rateLimits/read",
@@ -451,6 +458,9 @@ fn read_account(id: &str, stop: &mpsc::Receiver<()>) -> (R<Snapshot>, R<Usage>) 
                     stop,
                 )
                 .and_then(|v| parse(&v));
+            if let Ok(snapshot) = &mut limits {
+                kickoff::check(id, snapshot, &mut client, stop, send);
+            }
             let usage = if cancelled(stop) {
                 Err("Token 查询已取消".into())
             } else {
@@ -481,7 +491,7 @@ pub fn check() -> Value {
     let mut results = vec![];
     let (_tx, stop) = mpsc::channel();
     for (id, label, _) in book {
-        let (limits, usage) = read_account(&id, &stop);
+        let (limits, usage) = read_account(&id, &stop, false);
         let limits = match limits {
             Ok(snapshot) => json!({"ok":true,"usage":snapshot.value()}),
             Err(error) => json!({"ok":false,"error":error}),

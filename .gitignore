@@ -29,3 +29,5 @@ usage-check.json
 
 notes.json
 notes.*.tmp
+kickoff.json
+kickoff.*.tmp
